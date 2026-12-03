@@ -1,55 +1,149 @@
-name: Run Sanity Tests on LambdaTest test run
+name: TestNG Selenium Suite with LambdaTest Test Manager Reporting
+
 on:
   push:
-    branches:
-      - main
+    branches: [ main, master ]
   pull_request:
-    branches:
-      - main
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  LT_PROJECT_ID: 01M8Y3C96FGVM16H50TTK312BY
+  LT_ENVIRONMENT_ID: 5
+  # Test scenario -> LambdaTest Test Manager test case id
+  TC_TODO1: 01M8Y4QEH1FCYWXPFSMH8ZXA4S   # TestNGTodo1 (Safari)  -> TC-56444
+  TC_TODO2: 01M8Y4Q1SFSVB01VS03ZPC3MEV   # TestNGTodo2 (Chrome)  -> TC-56442
+  TC_TODO3: 01M8Y4NPT16A4BHZKKWQGMVZ9D   # TestNGTodo3 (Chrome)  -> TC-56441
+
 jobs:
-  sanity-test:
-    runs-on: ubuntu-latest
+  test:
+    # macOS runner needed because TestNGTodo1 drives Safari locally.
+    runs-on: macos-latest
+
     steps:
-      - name: Trigger Sanity Test on LambdaTest
-        id: trigger-test
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Enable Safari remote automation
+        run: sudo safaridriver --enable
+
+      - name: Create LambdaTest Test Manager run and attach all 3 test cases
+        id: create_run
+        env:
+          LT_USERNAME: ${{ secrets.LT_USERNAME }}
+          LT_ACCESS_KEY: ${{ secrets.LT_ACCESS_KEY }}
         run: |
-          echo "Triggering sanity tests on LambdaTest..."
-          response=$(curl --silent --location "https://test-manager-api.lambdatest.com/api/atm/v1/hyperexecute" \
-            --header "accept: application/json" \
+          AUTH=$(printf '%s:%s' "$LT_USERNAME" "$LT_ACCESS_KEY" | base64)
+          RESPONSE=$(curl -s --request POST \
+            --url "https://test-manager-api.lambdatest.com/api/v1/test-run" \
+            --header "Authorization: Basic $AUTH" \
             --header "Content-Type: application/json" \
-            --header "Authorization: Basic ${{ secrets.LT_AUTH }}" \
-            --data '{
-              "test_run_id": "01M0ZWVYRX6CY5QXCR9RC4ETXD",
-              "concurrency": 1,
-              "mobile_region": "ap"
-            }')
-          echo "Response:"
-          echo "$response"
-          job_id=$(echo "$response" | jq -r '.job_id // empty')
-          if [[ -z "$job_id" ]]; then
-            job_id=$(echo "$response" | jq -r '.app_job_id // empty')
-          fi
-          if [[ -z "$job_id" || "$job_id" == "null" ]]; then
-            echo "Failed to retrieve Job ID."
-            exit 1
-          fi
-          echo "Job ID: $job_id"
-          echo "job_id=$job_id" >> "$GITHUB_OUTPUT"
-      - name: Check Test Status
+            --data "{
+              \"title\": \"GitHub Actions Run #${{ github.run_number }}\",
+              \"objective\": \"Automated run triggered from GitHub Actions\",
+              \"test_run_instances\": [
+                {\"test_case_id\": \"$TC_TODO1\", \"environment_id\": $LT_ENVIRONMENT_ID},
+                {\"test_case_id\": \"$TC_TODO2\", \"environment_id\": $LT_ENVIRONMENT_ID},
+                {\"test_case_id\": \"$TC_TODO3\", \"environment_id\": $LT_ENVIRONMENT_ID}
+              ],
+              \"tags\": [\"github-actions\"],
+              \"project_id\": \"$LT_PROJECT_ID\",
+              \"is_auteur_generated\": false
+            }")
+          echo "$RESPONSE"
+          RUN_ID=$(python3 -c "
+          import json, sys
+          print(json.load(sys.stdin)['id'])
+          " <<< "$RESPONSE")
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Map test cases to their run instance IDs
+        id: instances
+        env:
+          LT_USERNAME: ${{ secrets.LT_USERNAME }}
+          LT_ACCESS_KEY: ${{ secrets.LT_ACCESS_KEY }}
+          RUN_ID: ${{ steps.create_run.outputs.run_id }}
         run: |
-          echo "Checking test status..."
-          job_id="${{ steps.trigger-test.outputs.job_id }}"
-          echo "Job ID: $job_id"
-          sleep 240
-          response=$(curl --silent --location "https://api.hyperexecute.cloud/v2.0/job/$job_id" \
-            --header "accept: application/json" \
-            --header "Authorization: Basic ${{ secrets.LT_AUTH }}")
-          echo "Response:"
-          echo "$response"
-          status=$(echo "$response" | jq -r '.data.status')
-          echo "Test Status: $status"
-          if [[ "$status" != "completed" ]]; then
-            echo "Tests failed or are still running."
-            exit 1
-          fi
-          echo "Sanity tests completed successfully."
+          AUTH=$(printf '%s:%s' "$LT_USERNAME" "$LT_ACCESS_KEY" | base64)
+          curl -s --url "https://test-manager-api.lambdatest.com/api/v1/test-run/instances/$RUN_ID" \
+            --header "Authorization: Basic $AUTH" -o instances.json
+
+          python3 -c "
+          import json, os
+          with open('instances.json') as f:
+              data = json.load(f)
+          wanted = {
+              os.environ['TC_TODO1']: 'todo1_instance_id',
+              os.environ['TC_TODO2']: 'todo2_instance_id',
+              os.environ['TC_TODO3']: 'todo3_instance_id',
+          }
+          for item in data['test_run_instances']['data']:
+              key = wanted.get(item['test_case_id'])
+              if key:
+                  print(key + '=' + str(item['id']))
+          " >> "$GITHUB_OUTPUT"
+
+      - name: Run TestNGTodo1, TestNGTodo2, TestNGTodo3 in parallel
+        id: run_tests
+        continue-on-error: true
+        run: mvn -B test -Dsuite=parallel.xml
+
+      - name: Report Pass/Fail status back to Test Manager
+        if: always()
+        env:
+          LT_USERNAME: ${{ secrets.LT_USERNAME }}
+          LT_ACCESS_KEY: ${{ secrets.LT_ACCESS_KEY }}
+          TODO1_INSTANCE_ID: ${{ steps.instances.outputs.todo1_instance_id }}
+          TODO2_INSTANCE_ID: ${{ steps.instances.outputs.todo2_instance_id }}
+          TODO3_INSTANCE_ID: ${{ steps.instances.outputs.todo3_instance_id }}
+        run: |
+          AUTH=$(printf '%s:%s' "$LT_USERNAME" "$LT_ACCESS_KEY" | base64)
+
+          python3 -c "
+          import xml.etree.ElementTree as ET
+          tree = ET.parse('target/surefire-reports/testng-results.xml')
+          for cls in tree.getroot().iter('class'):
+              simple = cls.get('name').split('.')[-1]
+              status = 'Failed'
+              for tm in cls.iter('test-method'):
+                  if tm.get('is-config') != 'true' and tm.get('name') == 'basicTest':
+                      status = 'Passed' if tm.get('status') == 'PASS' else 'Failed'
+              print(simple + '=' + status)
+          " > results.env
+          cat results.env
+          source results.env
+
+          update_instance() {
+            INSTANCE_ID="$1"
+            STATUS="$2"
+            if [ -n "$INSTANCE_ID" ] && [ -n "$STATUS" ]; then
+              curl -s --request PUT \
+                --url "https://test-manager-api.lambdatest.com/api/v1/test-run/instance/$INSTANCE_ID" \
+                --header "Authorization: Basic $AUTH" \
+                --header "Content-Type: application/json" \
+                --data "{\"status\": \"$STATUS\"}"
+              echo "Updated instance $INSTANCE_ID -> $STATUS"
+            fi
+          }
+
+          update_instance "$TODO1_INSTANCE_ID" "$TestNGTodo1"
+          update_instance "$TODO2_INSTANCE_ID" "$TestNGTodo2"
+          update_instance "$TODO3_INSTANCE_ID" "$TestNGTodo3"
+
+      - name: Upload Surefire reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports
+
+      - name: Fail job if any test failed
+        if: steps.run_tests.outcome == 'failure'
+        run: exit 1
